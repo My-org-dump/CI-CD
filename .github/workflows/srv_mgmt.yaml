@@ -62,7 +62,7 @@ jobs:
           }
 
       - name: Show current state
-        shell: pwsh
+        shell: powershell
         env:
           SERVICE_NAME: ${{ inputs.service_name }}
         run: |
@@ -76,7 +76,7 @@ jobs:
 
       - name: Run action
         if: ${{ inputs.action != 'status' }}
-        shell: pwsh
+        shell: powershell
         env:
           SERVICE_NAME: ${{ inputs.service_name }}
           ACTION: ${{ inputs.action }}
@@ -142,7 +142,7 @@ jobs:
 
       - name: Show final state and summary
         if: ${{ always() }}
-        shell: pwsh
+        shell: powershell
         env:
           SERVICE_NAME: ${{ inputs.service_name }}
           ACTION: ${{ inputs.action }}
