@@ -1,4 +1,4 @@
-name: Manage Windows Service
+name: Manage Win Srv
 
 on:
   workflow_dispatch:
