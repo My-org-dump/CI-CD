@@ -1,16 +1,24 @@
 name: Manage Windows Service
 
+# Runs on a dedicated self-hosted runner and controls a service on a
+# DIFFERENT target VM over PowerShell remoting (WinRM).
+# Place this file at: .github/workflows/manage-windows-service.yml
+
 on:
   workflow_dispatch:
     inputs:
-      service_name:
-        description: "Windows service name (not display name), e.g. Spooler"
-        required: true
-        type: string
-      action:
-        description: "Action to perform"
-        required: true
+      environment:
+        description: Target environment (selects the VM and credentials)
         type: choice
+        required: true
+        options:
+          - dev
+          - staging
+          - prod
+      action:
+        description: Action to perform
+        type: choice
+        required: true
         options:
           - status
           - start
@@ -18,148 +26,150 @@ on:
           - pause
           - resume
           - restart
-      runner_label:
-        description: "Runner label of the target server"
+      service_name:
+        description: Service name (not display name), e.g. W3SVC
+        type: string
         required: true
-        default: "windows"
-        type: string
-      timeout_seconds:
-        description: "Seconds to wait for the service to reach the desired state"
-        required: false
-        default: "60"
-        type: string
+      force:
+        description: Also stop/restart dependent services (stop & restart only)
+        type: boolean
+        default: false
 
-# Least privilege for the GITHUB_TOKEN; the job only needs to run scripts
+# Never run two operations against the same service at once
+concurrency:
+  group: winsvc-${{ inputs.environment }}-${{ inputs.service_name }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
-# Prevent two operations on the same service/server at the same time
-concurrency:
-  group: service-${{ inputs.runner_label }}-${{ inputs.service_name }}
-  cancel-in-progress: false
-
 jobs:
   manage-service:
-    name: ${{ inputs.action }} ${{ inputs.service_name }}
-    runs-on: [self-hosted, windows, "${{ inputs.runner_label }}"]
-    # Use a protected environment (Settings > Environments) to require approvals
-    environment: windows-services
-    timeout-minutes: 15
+    name: ${{ inputs.action }} ${{ inputs.service_name }} (${{ inputs.environment }})
+    # Labels of the separate runner that has network access to the target VM
+    runs-on: [self-hosted, windows, svc-admin]
+    # Environment gives you per-env secrets/vars and optional required reviewers (use for prod)
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 10
 
     steps:
-      - name: Validate inputs
-        shell: pwsh
+      - name: ${{ inputs.action }} service on target VM
+        shell: powershell
         env:
-          SERVICE_NAME: ${{ inputs.service_name }}
-          TIMEOUT: ${{ inputs.timeout_seconds }}
-        run: |
-          # Inputs are passed via env vars (not inlined) to avoid script injection
-          if ($env:SERVICE_NAME -notmatch '^[A-Za-z0-9_.\-$]+$') {
-            throw "Invalid service name '$($env:SERVICE_NAME)'. Allowed: letters, digits, _ . - $"
-          }
-          if ($env:TIMEOUT -notmatch '^\d+$' -or [int]$env:TIMEOUT -lt 1 -or [int]$env:TIMEOUT -gt 600) {
-            throw "timeout_seconds must be a number between 1 and 600."
-          }
-
-      - name: Show current state
-        shell: pwsh
-        env:
-          SERVICE_NAME: ${{ inputs.service_name }}
-        run: |
-          $svc = Get-Service -Name $env:SERVICE_NAME -ErrorAction Stop
-          Write-Host "Computer       : $env:COMPUTERNAME"
-          Write-Host "Service        : $($svc.Name) ($($svc.DisplayName))"
-          Write-Host "Status         : $($svc.Status)"
-          Write-Host "StartType      : $($svc.StartType)"
-          Write-Host "CanStop        : $($svc.CanStop)"
-          Write-Host "CanPauseResume : $($svc.CanPauseAndContinue)"
-
-      - name: Run action
-        if: ${{ inputs.action != 'status' }}
-        shell: pwsh
-        env:
-          SERVICE_NAME: ${{ inputs.service_name }}
-          ACTION: ${{ inputs.action }}
-          TIMEOUT: ${{ inputs.timeout_seconds }}
+          # Environment-level variables / secrets (Settings > Environments)
+          TARGET_HOST:  ${{ vars.TARGET_HOST }}        # e.g. app-vm-01.corp.local
+          USE_SSL:      ${{ vars.WINRM_USE_SSL }}      # 'true' to use HTTPS (5986)
+          WINRM_USER:   ${{ secrets.WINRM_USERNAME }}  # e.g. CORP\svc-github-ops
+          WINRM_PASS:   ${{ secrets.WINRM_PASSWORD }}
+          # User inputs are passed via env vars, never interpolated into the script
+          SVC_NAME:     ${{ inputs.service_name }}
+          SVC_ACTION:   ${{ inputs.action }}
+          SVC_FORCE:    ${{ inputs.force }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $name    = $env:SERVICE_NAME
-          $timeout = [TimeSpan]::FromSeconds([int]$env:TIMEOUT)
 
-          function Wait-ForStatus {
-              param([string]$Name, [string]$Desired)
-              $svc = Get-Service -Name $Name
-              try {
-                  $svc.WaitForStatus($Desired, $timeout)
-              } catch [System.ServiceProcess.TimeoutException] {
-                  $svc.Refresh()
-                  throw "Timed out after $($timeout.TotalSeconds)s waiting for '$Name' to reach '$Desired' (current: $($svc.Status))."
-              }
-              Write-Host "'$Name' is now $Desired."
+          # ---- Input validation -------------------------------------------
+          if ($env:SVC_NAME -notmatch '^[A-Za-z0-9_.\-$ ]+$') {
+            throw "Invalid service name: '$($env:SVC_NAME)'"
+          }
+          if ([string]::IsNullOrWhiteSpace($env:TARGET_HOST)) {
+            throw "TARGET_HOST variable is not set for this environment."
           }
 
-          $svc = Get-Service -Name $name
-          Write-Host "Current status: $($svc.Status). Requested action: $($env:ACTION)"
+          # ---- Connect to target VM ---------------------------------------
+          $secure = ConvertTo-SecureString $env:WINRM_PASS -AsPlainText -Force
+          $cred   = New-Object System.Management.Automation.PSCredential($env:WINRM_USER, $secure)
 
-          switch ($env:ACTION) {
-              'start' {
-                  if ($svc.Status -eq 'Running') { Write-Host "Already running."; break }
-                  if ($svc.StartType -eq 'Disabled') { throw "Service is Disabled and cannot be started." }
-                  Start-Service -Name $name
-                  Wait-ForStatus $name 'Running'
-              }
-              'stop' {
-                  if ($svc.Status -eq 'Stopped') { Write-Host "Already stopped."; break }
-                  if (-not $svc.CanStop) { throw "Service does not accept stop requests." }
-                  Stop-Service -Name $name -Force
-                  Wait-ForStatus $name 'Stopped'
-              }
-              'pause' {
-                  if ($svc.Status -eq 'Paused') { Write-Host "Already paused."; break }
-                  if ($svc.Status -ne 'Running') { throw "Service must be Running to pause (current: $($svc.Status))." }
-                  if (-not $svc.CanPauseAndContinue) { throw "Service does not support pause/continue." }
-                  Suspend-Service -Name $name
-                  Wait-ForStatus $name 'Paused'
-              }
-              'resume' {
-                  if ($svc.Status -eq 'Running') { Write-Host "Already running."; break }
-                  if ($svc.Status -ne 'Paused') { throw "Service must be Paused to resume (current: $($svc.Status))." }
-                  Resume-Service -Name $name
-                  Wait-ForStatus $name 'Running'
-              }
-              'restart' {
-                  if ($svc.Status -ne 'Stopped') {
-                      if (-not $svc.CanStop) { throw "Service does not accept stop requests; cannot restart." }
-                      Stop-Service -Name $name -Force
-                      Wait-ForStatus $name 'Stopped'
+          $sessionArgs = @{
+            ComputerName = $env:TARGET_HOST
+            Credential   = $cred
+          }
+          if ($env:USE_SSL -eq 'true') { $sessionArgs.UseSSL = $true }
+
+          $session = New-PSSession @sessionArgs
+          try {
+            $result = Invoke-Command -Session $session `
+              -ArgumentList $env:SVC_NAME, $env:SVC_ACTION, ([bool]::Parse($env:SVC_FORCE)) `
+              -ScriptBlock {
+                param($Name, $Action, $Force)
+                $ErrorActionPreference = 'Stop'
+                $timeout = [TimeSpan]::FromSeconds(60)
+
+                $svc = Get-Service -Name $Name   # throws if it doesn't exist
+                Write-Output "[$env:COMPUTERNAME] '$($svc.DisplayName)' is currently: $($svc.Status)"
+
+                switch ($Action) {
+                  'status' { }
+
+                  'start' {
+                    if ($svc.Status -eq 'Running') { Write-Output 'Already running - nothing to do.' }
+                    else {
+                      Start-Service -Name $Name
+                      $svc.WaitForStatus('Running', $timeout)
+                    }
                   }
-                  if ($svc.StartType -eq 'Disabled') { throw "Service is Disabled and cannot be started." }
-                  Start-Service -Name $name
-                  Wait-ForStatus $name 'Running'
+
+                  'stop' {
+                    if ($svc.Status -eq 'Stopped') { Write-Output 'Already stopped - nothing to do.' }
+                    else {
+                      if ($Force) { Stop-Service -Name $Name -Force } else { Stop-Service -Name $Name }
+                      $svc.WaitForStatus('Stopped', $timeout)
+                    }
+                  }
+
+                  'pause' {
+                    if (-not $svc.CanPauseAndContinue) { throw "Service '$Name' does not support pause/continue." }
+                    if ($svc.Status -eq 'Paused') { Write-Output 'Already paused - nothing to do.' }
+                    elseif ($svc.Status -ne 'Running') { throw "Can only pause a running service (current: $($svc.Status))." }
+                    else {
+                      Suspend-Service -Name $Name
+                      $svc.WaitForStatus('Paused', $timeout)
+                    }
+                  }
+
+                  'resume' {
+                    if ($svc.Status -eq 'Running') { Write-Output 'Already running - nothing to do.' }
+                    elseif ($svc.Status -ne 'Paused') { throw "Can only resume a paused service (current: $($svc.Status))." }
+                    else {
+                      Resume-Service -Name $Name
+                      $svc.WaitForStatus('Running', $timeout)
+                    }
+                  }
+
+                  'restart' {
+                    if ($svc.Status -eq 'Stopped') { Start-Service -Name $Name }
+                    elseif ($Force) { Restart-Service -Name $Name -Force }
+                    else { Restart-Service -Name $Name }
+                    $svc.Refresh()
+                    $svc.WaitForStatus('Running', $timeout)
+                  }
+
+                  default { throw "Unsupported action: $Action" }
+                }
+
+                $svc.Refresh()
+                [pscustomobject]@{
+                  Host        = $env:COMPUTERNAME
+                  Service     = $svc.Name
+                  DisplayName = $svc.DisplayName
+                  Status      = $svc.Status.ToString()
+                }
               }
-              default { throw "Unknown action '$($env:ACTION)'." }
-          }
 
-      - name: Show final state and summary
-        if: ${{ always() }}
-        shell: pwsh
-        env:
-          SERVICE_NAME: ${{ inputs.service_name }}
-          ACTION: ${{ inputs.action }}
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          $svc = Get-Service -Name $env:SERVICE_NAME -ErrorAction SilentlyContinue
-          $final = if ($svc) { $svc.Status } else { 'Not found' }
-          Write-Host "Final status of '$($env:SERVICE_NAME)': $final"
+            Write-Output "Final state: $($result.Service) is $($result.Status) on $($result.Host)"
 
-          @"
-          ### Windows Service Operation
+            # Job summary
+            @"
+          ### Windows service operation
           | Field | Value |
           |---|---|
-          | Server | $env:COMPUTERNAME |
-          | Service | $($env:SERVICE_NAME) |
-          | Action | $($env:ACTION) |
-          | Final status | $final |
-          | Job result | $($env:JOB_STATUS) |
-          | Triggered by | ${{ github.actor }} |
+          | Environment | ${{ inputs.environment }} |
+          | Host | $($result.Host) |
+          | Service | $($result.Service) ($($result.DisplayName)) |
+          | Action | $($env:SVC_ACTION) |
+          | Final status | **$($result.Status)** |
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          finally {
+            if ($session) { Remove-PSSession $session }
+          }
