@@ -48,7 +48,7 @@ jobs:
 
     steps:
       - name: Validate inputs
-        shell: pwsh
+        shell: powershell
         env:
           SERVICE_NAME: ${{ inputs.service_name }}
           TIMEOUT: ${{ inputs.timeout_seconds }}
