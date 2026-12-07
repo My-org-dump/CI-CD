@@ -1,0 +1,165 @@
+name: Manage Windows Service
+
+on:
+  workflow_dispatch:
+    inputs:
+      service_name:
+        description: "Windows service name (not display name), e.g. Spooler"
+        required: true
+        type: string
+      action:
+        description: "Action to perform"
+        required: true
+        type: choice
+        options:
+          - status
+          - start
+          - stop
+          - pause
+          - resume
+          - restart
+      runner_label:
+        description: "Runner label of the target server"
+        required: true
+        default: "windows"
+        type: string
+      timeout_seconds:
+        description: "Seconds to wait for the service to reach the desired state"
+        required: false
+        default: "60"
+        type: string
+
+# Least privilege for the GITHUB_TOKEN; the job only needs to run scripts
+permissions:
+  contents: read
+
+# Prevent two operations on the same service/server at the same time
+concurrency:
+  group: service-${{ inputs.runner_label }}-${{ inputs.service_name }}
+  cancel-in-progress: false
+
+jobs:
+  manage-service:
+    name: ${{ inputs.action }} ${{ inputs.service_name }}
+    runs-on: [self-hosted, windows, "${{ inputs.runner_label }}"]
+    # Use a protected environment (Settings > Environments) to require approvals
+    environment: windows-services
+    timeout-minutes: 15
+
+    steps:
+      - name: Validate inputs
+        shell: pwsh
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          TIMEOUT: ${{ inputs.timeout_seconds }}
+        run: |
+          # Inputs are passed via env vars (not inlined) to avoid script injection
+          if ($env:SERVICE_NAME -notmatch '^[A-Za-z0-9_.\-$]+$') {
+            throw "Invalid service name '$($env:SERVICE_NAME)'. Allowed: letters, digits, _ . - $"
+          }
+          if ($env:TIMEOUT -notmatch '^\d+$' -or [int]$env:TIMEOUT -lt 1 -or [int]$env:TIMEOUT -gt 600) {
+            throw "timeout_seconds must be a number between 1 and 600."
+          }
+
+      - name: Show current state
+        shell: pwsh
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+        run: |
+          $svc = Get-Service -Name $env:SERVICE_NAME -ErrorAction Stop
+          Write-Host "Computer       : $env:COMPUTERNAME"
+          Write-Host "Service        : $($svc.Name) ($($svc.DisplayName))"
+          Write-Host "Status         : $($svc.Status)"
+          Write-Host "StartType      : $($svc.StartType)"
+          Write-Host "CanStop        : $($svc.CanStop)"
+          Write-Host "CanPauseResume : $($svc.CanPauseAndContinue)"
+
+      - name: Run action
+        if: ${{ inputs.action != 'status' }}
+        shell: pwsh
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          ACTION: ${{ inputs.action }}
+          TIMEOUT: ${{ inputs.timeout_seconds }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name    = $env:SERVICE_NAME
+          $timeout = [TimeSpan]::FromSeconds([int]$env:TIMEOUT)
+
+          function Wait-ForStatus {
+              param([string]$Name, [string]$Desired)
+              $svc = Get-Service -Name $Name
+              try {
+                  $svc.WaitForStatus($Desired, $timeout)
+              } catch [System.ServiceProcess.TimeoutException] {
+                  $svc.Refresh()
+                  throw "Timed out after $($timeout.TotalSeconds)s waiting for '$Name' to reach '$Desired' (current: $($svc.Status))."
+              }
+              Write-Host "'$Name' is now $Desired."
+          }
+
+          $svc = Get-Service -Name $name
+          Write-Host "Current status: $($svc.Status). Requested action: $($env:ACTION)"
+
+          switch ($env:ACTION) {
+              'start' {
+                  if ($svc.Status -eq 'Running') { Write-Host "Already running."; break }
+                  if ($svc.StartType -eq 'Disabled') { throw "Service is Disabled and cannot be started." }
+                  Start-Service -Name $name
+                  Wait-ForStatus $name 'Running'
+              }
+              'stop' {
+                  if ($svc.Status -eq 'Stopped') { Write-Host "Already stopped."; break }
+                  if (-not $svc.CanStop) { throw "Service does not accept stop requests." }
+                  Stop-Service -Name $name -Force
+                  Wait-ForStatus $name 'Stopped'
+              }
+              'pause' {
+                  if ($svc.Status -eq 'Paused') { Write-Host "Already paused."; break }
+                  if ($svc.Status -ne 'Running') { throw "Service must be Running to pause (current: $($svc.Status))." }
+                  if (-not $svc.CanPauseAndContinue) { throw "Service does not support pause/continue." }
+                  Suspend-Service -Name $name
+                  Wait-ForStatus $name 'Paused'
+              }
+              'resume' {
+                  if ($svc.Status -eq 'Running') { Write-Host "Already running."; break }
+                  if ($svc.Status -ne 'Paused') { throw "Service must be Paused to resume (current: $($svc.Status))." }
+                  Resume-Service -Name $name
+                  Wait-ForStatus $name 'Running'
+              }
+              'restart' {
+                  if ($svc.Status -ne 'Stopped') {
+                      if (-not $svc.CanStop) { throw "Service does not accept stop requests; cannot restart." }
+                      Stop-Service -Name $name -Force
+                      Wait-ForStatus $name 'Stopped'
+                  }
+                  if ($svc.StartType -eq 'Disabled') { throw "Service is Disabled and cannot be started." }
+                  Start-Service -Name $name
+                  Wait-ForStatus $name 'Running'
+              }
+              default { throw "Unknown action '$($env:ACTION)'." }
+          }
+
+      - name: Show final state and summary
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          SERVICE_NAME: ${{ inputs.service_name }}
+          ACTION: ${{ inputs.action }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          $svc = Get-Service -Name $env:SERVICE_NAME -ErrorAction SilentlyContinue
+          $final = if ($svc) { $svc.Status } else { 'Not found' }
+          Write-Host "Final status of '$($env:SERVICE_NAME)': $final"
+
+          @"
+          ### Windows Service Operation
+          | Field | Value |
+          |---|---|
+          | Server | $env:COMPUTERNAME |
+          | Service | $($env:SERVICE_NAME) |
+          | Action | $($env:ACTION) |
+          | Final status | $final |
+          | Job result | $($env:JOB_STATUS) |
+          | Triggered by | ${{ github.actor }} |
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
