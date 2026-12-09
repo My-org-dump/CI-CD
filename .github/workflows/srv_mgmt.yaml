@@ -50,7 +50,7 @@ jobs:
       - name: Validate inputs
         shell: powershell
         env:
-          SERVICE_NAME: ${{ inputs.service_name }}
+          SERVICE_NAME: "${{ inputs.service_name }}"
           TIMEOUT: ${{ inputs.timeout_seconds }}
         run: |
           # Inputs are passed via env vars (not inlined) to avoid script injection
