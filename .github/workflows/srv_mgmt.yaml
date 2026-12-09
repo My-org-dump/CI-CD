@@ -60,7 +60,14 @@ jobs:
           if ($env:TIMEOUT -notmatch '^\d+$' -or [int]$env:TIMEOUT -lt 1 -or [int]$env:TIMEOUT -gt 600) {
             throw "timeout_seconds must be a number between 1 and 600."
           }
-
+      - name: set execution policy
+        shell: powershell
+        env:
+          Execution_policy: "RemoteSigned"
+          Scope: "CurrentUser"
+        run: |
+          Set-ExecutionPolicy -ExecutionPolicy $env:Execution_policy -Scope $env:SCOPE -Force    
+        
       - name: Show current state
         shell: powershell
         env:
