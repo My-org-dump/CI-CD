@@ -1,0 +1,92 @@
+name: Create Windows Service
+
+on:
+  workflow_dispatch:
+    inputs:
+      service_name:
+        description: "Service name"
+        required: true
+        default: "MyNewService"
+      display_name:
+        description: "Display name"
+        required: true
+        default: "My New Service"
+      exe_path:
+        description: "Full path of the executable on the target VM"
+        required: true
+        default: 'E:\inetapp\MyNewService\MyNewService.exe'
+      start_type:
+        description: "Startup type"
+        required: true
+        type: choice
+        options: [Automatic, Manual, Disabled]
+        default: Automatic
+
+jobs:
+  create-service:
+    runs-on: [self-hosted, windows]   # the separate runner, not the target VM
+    steps:
+      - name: Create or update service on target VM
+        shell: powershell
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_ADMIN_USER }}        # e.g. .\azureadmin or VMNAME\azureadmin
+          VM_PASS: ${{ secrets.VM_ADMIN_PASSWORD }}
+          SVC_NAME: ${{ inputs.service_name }}
+          SVC_DISPLAY: ${{ inputs.display_name }}
+          SVC_EXE: ${{ inputs.exe_path }}
+          SVC_START: ${{ inputs.start_type }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $secure = ConvertTo-SecureString $env:VM_PASS -AsPlainText -Force
+          $cred   = New-Object System.Management.Automation.PSCredential($env:VM_USER, $secure)
+
+          # Skip cert checks only if the WinRM HTTPS listener uses a self-signed cert
+          $opt = New-PSSessionOption -SkipCACheck -SkipCNCheck -SkipRevocationCheck
+
+          $session = New-PSSession -ComputerName $env:VM_HOST -Credential $cred `
+                       -UseSSL -SessionOption $opt
+
+          try {
+            Invoke-Command -Session $session `
+              -ArgumentList $env:SVC_NAME, $env:SVC_DISPLAY, $env:SVC_EXE, $env:SVC_START `
+              -ScriptBlock {
+                param($Name, $Display, $Exe, $StartType)
+                $ErrorActionPreference = 'Stop'
+
+                if (-not (Test-Path $Exe)) {
+                  throw "Executable not found on target VM: $Exe"
+                }
+
+                $binPath  = "`"$Exe`""
+                $existing = Get-Service -Name $Name -ErrorAction SilentlyContinue
+
+                if ($existing) {
+                  Write-Output "Service '$Name' exists - updating configuration."
+                  if ($existing.Status -ne 'Stopped') {
+                    Stop-Service -Name $Name -Force
+                    $existing.WaitForStatus('Stopped', '00:00:30')
+                  }
+                  & sc.exe config $Name binPath= $binPath DisplayName= $Display | Out-Null
+                  Set-Service -Name $Name -StartupType $StartType
+                }
+                else {
+                  Write-Output "Creating service '$Name'."
+                  New-Service -Name $Name `
+                              -BinaryPathName $binPath `
+                              -DisplayName $Display `
+                              -StartupType $StartType | Out-Null
+                }
+
+                if ($StartType -ne 'Disabled') {
+                  Start-Service -Name $Name
+                  (Get-Service -Name $Name).WaitForStatus('Running', '00:00:30')
+                }
+
+                Get-Service -Name $Name | Format-Table Name, DisplayName, Status, StartType -AutoSize
+              }
+          }
+          finally {
+            Remove-PSSession $session
+          }
